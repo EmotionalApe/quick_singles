@@ -13,4 +13,5 @@ class MatchEvent(Base):
     type : Mapped[str] = mapped_column(String(20),nullable=False)
     runs : Mapped[int] = mapped_column(Integer,default=0,nullable=False)
     legal : Mapped[bool] = mapped_column(Boolean, nullable=False)
+    client_event_id : Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
     created_at : Mapped[datetime] = mapped_column(DateTime(), default=datetime.utcnow,nullable=False)

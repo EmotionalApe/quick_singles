@@ -50,4 +50,6 @@ class AllMatchesResponse(BaseModel):
 class ScoringEventCreate(BaseModel):
     type : Literal["RUN", "WICKET", "NO_BALL", "WIDE"]
     runs : int | None = None
+    client_event_id : str | None = None
+
 

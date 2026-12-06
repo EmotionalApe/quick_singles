@@ -4,6 +4,7 @@ import secrets
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -67,7 +68,17 @@ def create_match(
     )
 
     db.add(match)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
     db.refresh(match)
 
     return MatchCreateResponse(
@@ -246,6 +257,32 @@ def get_match(
 
     return build_match_response(match, events, scorer_token)
        
+def _get_idempotent_match_response(
+    db: Session,
+    match_id: int,
+    client_event_id: str,
+    scorer_token: str | None,
+) -> MatchResponse | None:
+    """Return the existing match response if client_event_id was already recorded."""
+    existing_event = db.scalar(
+        select(MatchEvent).where(
+            MatchEvent.match_id == match_id,
+            MatchEvent.client_event_id == client_event_id,
+        )
+    )
+    if not existing_event:
+        return None
+    match = db.get(Match, match_id)
+    if match is None:
+        return None
+    all_events = db.scalars(
+        select(MatchEvent)
+        .where(MatchEvent.match_id == match_id)
+        .order_by(MatchEvent.sequence)
+    ).all()
+    return build_match_response(match, all_events, scorer_token)
+
+
 @router.post("/{match_id}/events", response_model=MatchResponse)
 def add_event(
     match_id: int,
@@ -266,6 +303,13 @@ def add_event(
             status_code=403,
             detail="Only the active scorer can score this match",
         )
+
+    if event_data.client_event_id:
+        idempotent_resp = _get_idempotent_match_response(
+            db, match_id, event_data.client_event_id, scorer_token
+        )
+        if idempotent_resp is not None:
+            return idempotent_resp
 
     if match.status not in {"INNINGS_1", "INNINGS_2"}:
         raise HTTPException(
@@ -314,6 +358,7 @@ def add_event(
         type=event_data.type,
         runs=runs,
         legal=legal,
+        client_event_id=event_data.client_event_id,
     )
 
     db.add(event)
@@ -347,7 +392,17 @@ def add_event(
         elif innings_is_complete(match, updated_score):
             match.status = "COMPLETED"
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     all_events = updated_events if match.current_innings == 1 else first_innings_events + updated_events
     return build_match_response(match, all_events, scorer_token)
@@ -384,7 +439,17 @@ def end_innings(
     else:
         match.status = "COMPLETED"
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     all_events = db.scalars(
         select(MatchEvent)
@@ -427,7 +492,17 @@ def start_second_innings(
     match.current_innings = 2
     match.status = "INNINGS_2"
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     all_events = db.scalars(
         select(MatchEvent)
@@ -487,7 +562,17 @@ def join_as_scorer(
     ).hexdigest()
 
     match.scorer_token_hash = new_token_hash
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     response.set_cookie(
         key="scorer_token",
@@ -526,7 +611,17 @@ def leave_scorer(
 
     match.scorer_token_hash = None
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     response.delete_cookie(
         key="scorer_token",
@@ -606,7 +701,17 @@ def undo_last_event(
         if not match_is_won_by_chasing(first_innings_score, current_score) and not innings_is_complete(match, current_score):
             match.status = "INNINGS_2"
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if event_data.client_event_id:
+            idempotent_resp = _get_idempotent_match_response(
+                db, match_id, event_data.client_event_id, scorer_token
+            )
+            if idempotent_resp is not None:
+                return idempotent_resp
+        raise
 
     all_events = remaining_events if match.current_innings == 1 else first_innings_events + remaining_events
     return build_match_response(match, all_events, scorer_token)

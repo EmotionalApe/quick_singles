@@ -49,7 +49,10 @@ export interface MatchCreateResponse {
 export interface ScoringEventRequest {
   type: EventType;
   runs?: number;
+  client_event_id?: string;
 }
+
+export type SyncStatus = 'SYNCED' | 'SYNCING' | 'ERROR';
 
 export interface MatchHistoryResponse {
   match_id: number;
