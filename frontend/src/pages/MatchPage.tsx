@@ -22,6 +22,21 @@ import {
 import type { Match, EventType, ScoringEventRequest, SyncStatus } from '../types/match';
 import { projectMatchState } from '../utils/optimisticScoring';
 
+function generateClientEventId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 11)}`;
+}
+
 export const MatchPage: React.FC = () => {
   const { matchId: paramMatchId } = useParams<{ matchId: string }>();
   const matchId = Number(paramMatchId);
@@ -35,7 +50,6 @@ export const MatchPage: React.FC = () => {
   // Pending optimistic scoring events queue
   const [pendingQueue, setPendingQueue] = useState<ScoringEventRequest[]>([]);
   const pendingQueueRef = useRef<ScoringEventRequest[]>([]);
-  pendingQueueRef.current = pendingQueue;
 
   // Sync state
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('SYNCED');
@@ -122,35 +136,36 @@ export const MatchPage: React.FC = () => {
           setConfirmedMatch(updatedMatch);
           setLastSyncedAt(new Date());
 
-          setPendingQueue((prev) => {
-            const updated = prev.filter(
-              (item) => item.client_event_id !== nextEvent.client_event_id
-            );
-            pendingQueueRef.current = updated;
-            return updated;
-          });
-        } catch (err: any) {
+          const nextQueue = pendingQueueRef.current.filter(
+            (item) => item.client_event_id !== nextEvent.client_event_id
+          );
+          pendingQueueRef.current = nextQueue;
+          setPendingQueue(nextQueue);
+        } catch (err: unknown) {
           if (!isMountedRef.current) return;
 
-          const status = err.response?.status;
+          const axiosErr = err as {
+            response?: { status?: number; data?: { detail?: string } };
+          };
+          const status = axiosErr.response?.status;
           if (status === 403) {
             // Scorer role revoked or session expired
             setActionError('Your scorer session is no longer active.');
             setSyncStatus('ERROR');
             setSyncError('Scorer session expired');
-            setPendingQueue([]);
             pendingQueueRef.current = [];
+            setPendingQueue([]);
             await fetchMatchState(true);
             return;
           } else if (status === 400) {
             // Definite rejection (e.g. innings already completed)
             setActionError(
-              err.response?.data?.detail || 'Scoring action rejected by server.'
+              axiosErr.response?.data?.detail || 'Scoring action rejected by server.'
             );
             setSyncStatus('ERROR');
             setSyncError('Action rejected');
-            setPendingQueue([]);
             pendingQueueRef.current = [];
+            setPendingQueue([]);
             await fetchMatchState(true);
             return;
           } else {
@@ -191,6 +206,10 @@ export const MatchPage: React.FC = () => {
     try {
       setIsSyncing(true);
       await fetchMatchState(true);
+      if (isMountedRef.current && pendingQueueRef.current.length === 0) {
+        setSyncStatus('SYNCED');
+        setSyncError(null);
+      }
     } finally {
       if (isMountedRef.current) {
         setIsSyncing(false);
@@ -245,7 +264,7 @@ export const MatchPage: React.FC = () => {
 
     setActionError(null);
 
-    const clientEventId = crypto.randomUUID();
+    const clientEventId = generateClientEventId();
     const newEvent: ScoringEventRequest = {
       type,
       runs,
@@ -253,11 +272,9 @@ export const MatchPage: React.FC = () => {
     };
 
     // 0ms immediate update: push to pendingQueue (which triggers displayedMatch useMemo)
-    setPendingQueue((prev) => {
-      const updated = [...prev, newEvent];
-      pendingQueueRef.current = updated;
-      return updated;
-    });
+    const nextQueue = [...pendingQueueRef.current, newEvent];
+    pendingQueueRef.current = nextQueue;
+    setPendingQueue(nextQueue);
     setSyncStatus('SYNCING');
 
     // Process asynchronously in sequence
