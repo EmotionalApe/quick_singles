@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useParams, useLocation, Link } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { Scoreboard } from '../components/Scoreboard';
@@ -19,7 +19,8 @@ import {
   startInnings,
   undoLastEvent,
 } from '../api/matches';
-import type { Match, EventType } from '../types/match';
+import type { Match, EventType, ScoringEventRequest, SyncStatus } from '../types/match';
+import { projectMatchState } from '../utils/optimisticScoring';
 
 export const MatchPage: React.FC = () => {
   const { matchId: paramMatchId } = useParams<{ matchId: string }>();
@@ -28,23 +29,40 @@ export const MatchPage: React.FC = () => {
   const location = useLocation();
   const isNewMatch = Boolean(location.state?.isNewMatch);
 
-  const [match, setMatch] = useState<Match | null>(null);
+  // Authoritative server state
+  const [confirmedMatch, setConfirmedMatch] = useState<Match | null>(null);
+
+  // Pending optimistic scoring events queue
+  const [pendingQueue, setPendingQueue] = useState<ScoringEventRequest[]>([]);
+  const pendingQueueRef = useRef<ScoringEventRequest[]>([]);
+  pendingQueueRef.current = pendingQueue;
+
+  // Sync state
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('SYNCED');
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  // Initial & error states
   const [initialLoading, setInitialLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [networkError, setNetworkError] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
 
   // Modals & Action States
   const [shareModalOpen, setShareModalOpen] = useState(isNewMatch);
-  const [isScoring, setIsScoring] = useState(false);
   const [isJoiningScorer, setIsJoiningScorer] = useState(false);
   const [scorerConflictMessage, setScorerConflictMessage] = useState<string | null>(null);
 
   const isMountedRef = useRef(true);
+  const isProcessingQueueRef = useRef(false);
 
-  // Fetch match state
+  // Derived optimistic match projection
+  const displayedMatch = useMemo(() => {
+    return projectMatchState(confirmedMatch, pendingQueue);
+  }, [confirmedMatch, pendingQueue]);
+
+  // Fetch authoritative match state from server
   const fetchMatchState = useCallback(async (isSilent = false) => {
     if (!matchId || isNaN(matchId)) {
       setNotFound(true);
@@ -55,7 +73,7 @@ export const MatchPage: React.FC = () => {
     try {
       const data = await getMatch(matchId);
       if (!isMountedRef.current) return;
-      setMatch(data);
+      setConfirmedMatch(data);
       setLastSyncedAt(new Date());
       setNetworkError(false);
       setNotFound(false);
@@ -73,7 +91,7 @@ export const MatchPage: React.FC = () => {
     }
   }, [matchId]);
 
-  // Initial load on mount (no automatic polling)
+  // Initial load on mount
   useEffect(() => {
     isMountedRef.current = true;
     fetchMatchState(false);
@@ -83,7 +101,91 @@ export const MatchPage: React.FC = () => {
     };
   }, [fetchMatchState]);
 
-  // Manual score sync
+  // Sequential queue processor: sends pending scoring requests one by one
+  const processQueue = useCallback(async () => {
+    if (isProcessingQueueRef.current) return;
+    if (!matchId || isNaN(matchId)) return;
+
+    isProcessingQueueRef.current = true;
+
+    try {
+      while (pendingQueueRef.current.length > 0) {
+        const nextEvent = pendingQueueRef.current[0];
+        setSyncStatus('SYNCING');
+        setSyncError(null);
+
+        try {
+          const updatedMatch = await scoreEvent(matchId, nextEvent);
+          if (!isMountedRef.current) return;
+
+          // Event confirmed by server: update base state and remove from queue
+          setConfirmedMatch(updatedMatch);
+          setLastSyncedAt(new Date());
+
+          setPendingQueue((prev) => {
+            const updated = prev.filter(
+              (item) => item.client_event_id !== nextEvent.client_event_id
+            );
+            pendingQueueRef.current = updated;
+            return updated;
+          });
+        } catch (err: any) {
+          if (!isMountedRef.current) return;
+
+          const status = err.response?.status;
+          if (status === 403) {
+            // Scorer role revoked or session expired
+            setActionError('Your scorer session is no longer active.');
+            setSyncStatus('ERROR');
+            setSyncError('Scorer session expired');
+            setPendingQueue([]);
+            pendingQueueRef.current = [];
+            await fetchMatchState(true);
+            return;
+          } else if (status === 400) {
+            // Definite rejection (e.g. innings already completed)
+            setActionError(
+              err.response?.data?.detail || 'Scoring action rejected by server.'
+            );
+            setSyncStatus('ERROR');
+            setSyncError('Action rejected');
+            setPendingQueue([]);
+            pendingQueueRef.current = [];
+            await fetchMatchState(true);
+            return;
+          } else {
+            // Network failure or timeout: keep event in queue for idempotent retry
+            setSyncStatus('ERROR');
+            setSyncError('Connection issue. Delivery waiting to sync.');
+            return;
+          }
+        }
+      }
+
+      if (isMountedRef.current && pendingQueueRef.current.length === 0) {
+        setSyncStatus('SYNCED');
+        setSyncError(null);
+      }
+    } finally {
+      isProcessingQueueRef.current = false;
+    }
+  }, [matchId, fetchMatchState]);
+
+  // Trigger queue processing whenever items exist
+  const triggerQueue = useCallback(() => {
+    setTimeout(() => {
+      processQueue();
+    }, 0);
+  }, [processQueue]);
+
+  // Retry unconfirmed events
+  const handleRetry = () => {
+    setSyncError(null);
+    setSyncStatus('SYNCING');
+    processQueue();
+  };
+
+  // Manual score sync (polling button)
   const handleManualSync = async () => {
     if (isSyncing) return;
     try {
@@ -131,43 +233,50 @@ export const MatchPage: React.FC = () => {
     }
   };
 
-  // Score delivery event
+  // Score delivery event - optimistic 0ms update + sequential queue
   const handleScoreEvent = async (type: EventType, runs?: number) => {
-    if (isScoring) return;
+    if (
+      !displayedMatch ||
+      (displayedMatch.status !== 'INNINGS_1' &&
+        displayedMatch.status !== 'INNINGS_2')
+    ) {
+      return;
+    }
+
     setActionError(null);
 
-    try {
-      setIsScoring(true);
-      const updatedMatch = await scoreEvent(matchId, { type, runs });
-      if (!isMountedRef.current) return;
-      setMatch(updatedMatch);
-      setLastSyncedAt(new Date());
-    } catch (err: any) {
-      if (!isMountedRef.current) return;
-      const status = err.response?.status;
-      if (status === 403) {
-        setActionError('Your scorer session is no longer active.');
-      } else {
-        setActionError(
-          err.response?.data?.detail || 'Failed to register delivery.'
-        );
-      }
-      await fetchMatchState(true);
-    } finally {
-      if (isMountedRef.current) {
-        setIsScoring(false);
-      }
-    }
+    const clientEventId = crypto.randomUUID();
+    const newEvent: ScoringEventRequest = {
+      type,
+      runs,
+      client_event_id: clientEventId,
+    };
+
+    // 0ms immediate update: push to pendingQueue (which triggers displayedMatch useMemo)
+    setPendingQueue((prev) => {
+      const updated = [...prev, newEvent];
+      pendingQueueRef.current = updated;
+      return updated;
+    });
+    setSyncStatus('SYNCING');
+
+    // Process asynchronously in sequence
+    triggerQueue();
   };
 
-  // Undo last ball
+  // Undo last ball (only allowed when pending queue is clear)
   const handleUndo = async () => {
+    if (pendingQueue.length > 0) {
+      setActionError('Please wait for pending deliveries to sync before undoing.');
+      return;
+    }
+
     setActionError(null);
     try {
-      setIsScoring(true);
+      setIsSyncing(true);
       const updatedMatch = await undoLastEvent(matchId);
       if (!isMountedRef.current) return;
-      setMatch(updatedMatch);
+      setConfirmedMatch(updatedMatch);
       setLastSyncedAt(new Date());
     } catch (err: any) {
       if (!isMountedRef.current) return;
@@ -175,19 +284,24 @@ export const MatchPage: React.FC = () => {
       await fetchMatchState(true);
     } finally {
       if (isMountedRef.current) {
-        setIsScoring(false);
+        setIsSyncing(false);
       }
     }
   };
 
   // End innings manually
   const handleEndInnings = async () => {
+    if (pendingQueue.length > 0) {
+      setActionError('Please wait for pending deliveries to sync before ending the innings.');
+      return;
+    }
+
     setActionError(null);
     try {
-      setIsScoring(true);
+      setIsSyncing(true);
       const updatedMatch = await endInnings(matchId);
       if (!isMountedRef.current) return;
-      setMatch(updatedMatch);
+      setConfirmedMatch(updatedMatch);
       setLastSyncedAt(new Date());
     } catch (err: any) {
       if (!isMountedRef.current) return;
@@ -195,7 +309,7 @@ export const MatchPage: React.FC = () => {
       await fetchMatchState(true);
     } finally {
       if (isMountedRef.current) {
-        setIsScoring(false);
+        setIsSyncing(false);
       }
     }
   };
@@ -204,10 +318,10 @@ export const MatchPage: React.FC = () => {
   const handleStartSecondInnings = async () => {
     setActionError(null);
     try {
-      setIsScoring(true);
+      setIsSyncing(true);
       const updatedMatch = await startInnings(matchId);
       if (!isMountedRef.current) return;
-      setMatch(updatedMatch);
+      setConfirmedMatch(updatedMatch);
       setLastSyncedAt(new Date());
     } catch (err: any) {
       if (!isMountedRef.current) return;
@@ -217,7 +331,7 @@ export const MatchPage: React.FC = () => {
       await fetchMatchState(true);
     } finally {
       if (isMountedRef.current) {
-        setIsScoring(false);
+        setIsSyncing(false);
       }
     }
   };
@@ -248,7 +362,7 @@ export const MatchPage: React.FC = () => {
   }
 
   // Render Initial Skeleton
-  if (initialLoading || !match) {
+  if (initialLoading || !displayedMatch) {
     return (
       <div className="min-h-screen flex flex-col bg-[#f3f2f8] text-black">
         <Navbar />
@@ -263,20 +377,25 @@ export const MatchPage: React.FC = () => {
     );
   }
 
-  const isScorer = match.viewer_role === 'SCORER';
-  const isMatchComplete = match.status === 'COMPLETED';
-  const isInningsBreak = match.status === 'INNINGS_BREAK';
-  const isLiveInnings = match.status === 'INNINGS_1' || match.status === 'INNINGS_2';
+  const isScorer = displayedMatch.viewer_role === 'SCORER';
+  const isMatchComplete = displayedMatch.status === 'COMPLETED';
+  const isInningsBreak = displayedMatch.status === 'INNINGS_BREAK';
+  const isLiveInnings =
+    displayedMatch.status === 'INNINGS_1' || displayedMatch.status === 'INNINGS_2';
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f3f2f8] text-black pb-4">
       <Navbar
-        matchId={match.match_id}
-        role={match.viewer_role}
+        matchId={displayedMatch.match_id}
+        role={displayedMatch.viewer_role}
         onShareClick={() => setShareModalOpen(true)}
       />
 
-      <main className={`mx-auto w-full max-w-md flex-1 px-3 sm:px-4 py-3 ${isScorer ? 'space-y-2' : 'space-y-3'}`}>
+      <main
+        className={`mx-auto w-full max-w-md flex-1 px-3 sm:px-4 py-3 ${
+          isScorer ? 'space-y-2' : 'space-y-3'
+        }`}
+      >
         {/* Network Retry Notification */}
         <NetworkBanner isRetrying={networkError} />
 
@@ -320,36 +439,39 @@ export const MatchPage: React.FC = () => {
         )}
 
         {/* Scoreboard Display (compact in scorer mode for zero-scroll viewport) */}
-        <Scoreboard match={match} compact={isScorer && isLiveInnings} />
+        <Scoreboard match={displayedMatch} compact={isScorer && isLiveInnings} />
 
-        {/* Sync Bar for Viewers or outside live scoring */}
-        {(!isScorer || !isLiveInnings) && (
-          <SyncBar
-            lastSyncedAt={lastSyncedAt}
-            isSyncing={isSyncing}
-            onSync={handleManualSync}
-          />
-        )}
+        {/* Sync Bar: Visible with real-time sync indicators and retry CTA */}
+        <SyncBar
+          lastSyncedAt={lastSyncedAt}
+          isSyncing={isSyncing}
+          onSync={handleManualSync}
+          syncStatus={syncStatus}
+          pendingCount={pendingQueue.length}
+          onRetry={handleRetry}
+          errorMessage={syncError}
+          compact={isScorer && isLiveInnings}
+        />
 
         {/* Recent Scoring Balls */}
-        <RecentEvents events={match.recent_events || []} />
+        <RecentEvents events={displayedMatch.recent_events || []} />
 
         {/* Innings Break Mode */}
         {isInningsBreak && (
           <InningsBreakCard
-            match={match}
+            match={displayedMatch}
             onStartSecondInnings={handleStartSecondInnings}
           />
         )}
 
         {/* Match Completed Mode */}
-        {isMatchComplete && <MatchResultCard match={match} />}
+        {isMatchComplete && <MatchResultCard match={displayedMatch} />}
 
         {/* Viewer CTA: Join as Scorer (Only if match not completed) */}
         {!isScorer && !isMatchComplete && (
           <div className="rounded-2xl border-2 border-black bg-white p-4 text-center space-y-2 shadow-[3px_3px_0px_#000]">
             <div className="text-xs font-bold text-slate-500">
-              {match.scorer_active
+              {displayedMatch.scorer_active
                 ? 'A scorer is currently recording this match.'
                 : 'No active scorer.'}
             </div>
@@ -369,17 +491,14 @@ export const MatchPage: React.FC = () => {
           <div className="space-y-2 pt-0.5">
             <ScoringControls
               onScore={handleScoreEvent}
-              disabled={isScoring}
+              disabled={false}
             />
 
             <ScorerActions
               onUndo={handleUndo}
               onEndInnings={handleEndInnings}
               onLeaveScorer={handleLeaveScorer}
-              onSync={handleManualSync}
-              isSyncing={isSyncing}
-              lastSyncedAt={lastSyncedAt}
-              disabled={isScoring}
+              disabled={pendingQueue.length > 0}
             />
           </div>
         )}
@@ -400,7 +519,7 @@ export const MatchPage: React.FC = () => {
 
       {/* Reusable Share Modal */}
       <ShareModal
-        matchId={match.match_id}
+        matchId={displayedMatch.match_id}
         isOpen={shareModalOpen}
         onClose={() => setShareModalOpen(false)}
       />

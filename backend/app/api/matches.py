@@ -267,6 +267,21 @@ def add_event(
             detail="Only the active scorer can score this match",
         )
 
+    if event_data.client_event_id:
+        existing_event = db.scalar(
+            select(MatchEvent).where(
+                MatchEvent.match_id == match_id,
+                MatchEvent.client_event_id == event_data.client_event_id,
+            )
+        )
+        if existing_event:
+            all_events = db.scalars(
+                select(MatchEvent)
+                .where(MatchEvent.match_id == match_id)
+                .order_by(MatchEvent.sequence)
+            ).all()
+            return build_match_response(match, all_events, scorer_token)
+
     if match.status not in {"INNINGS_1", "INNINGS_2"}:
         raise HTTPException(
             status_code=400,
@@ -314,6 +329,7 @@ def add_event(
         type=event_data.type,
         runs=runs,
         legal=legal,
+        client_event_id=event_data.client_event_id,
     )
 
     db.add(event)
